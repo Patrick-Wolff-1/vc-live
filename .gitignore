@@ -1,0 +1,9 @@
+node_modules/
+*.log
+*.vcdeck
+prompts/
+reports/
+SPEC.md
+sample/
+tests/
+tools/
