@@ -1,0 +1,486 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vc-live probe</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: 16px; background: #111; color: #eee;
+         font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  h1 { font-size: 20px; margin: 0 0 6px; }
+  p { margin: 6px 0; color: #bbb; }
+  button { min-height: 44px; min-width: 44px; padding: 10px 22px; margin: 6px 8px 6px 0;
+           font-size: 17px; border-radius: 10px; border: 1px solid #555;
+           background: #2a5bd7; color: #fff; }
+  button:disabled { background: #2a2a2a; color: #777; }
+  #stop { background: #7a2a2a; }
+  #status { font-size: 18px; margin: 10px 0; }
+  #words { min-height: 2.8em; padding: 10px; margin: 8px 0; background: #1c1c1c;
+           border-radius: 8px; color: #9fd; }
+  #counts { white-space: pre-wrap; font: 13px/1.4 Menlo, ui-monospace, monospace;
+            background: #1a1a1a; padding: 10px; border-radius: 8px; }
+  #result { display: block; width: 100%; box-sizing: border-box; min-height: 16em; margin: 8px 0;
+            font: 13px/1.4 Menlo, ui-monospace, monospace; background: #1a1a1a; color: #eee;
+            border: 1px solid #444; border-radius: 8px; padding: 10px; }
+  #errors { color: #f88; white-space: pre-wrap; font: 13px/1.4 Menlo, ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<h1>vc-live listening probe</h1>
+<p>Tap Start, then talk or let a talk play nearby. It runs two phases and needs no more taps.
+   When it says Done, tap Copy result and send it.</p>
+<div>
+  <button id="start" type="button">Start</button>
+  <button id="stop" type="button" disabled>Stop early</button>
+  <button id="copy" type="button" disabled>Copy result</button>
+</div>
+<div id="status">Ready.</div>
+<div id="words" aria-live="polite"></div>
+<div id="counts"></div>
+<textarea id="result" spellcheck="false" placeholder="The result appears here when the probe is done."></textarea>
+<div id="errors"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  var VERSION = 'probe/1';
+  var WATCHDOG_MS = 15000;
+  var pageErrors = [];
+
+  function $(id) { return document.getElementById(id); }
+
+  // Every failure ends up on the page: the person running this cannot open a console.
+  function showError(where, err) {
+    try {
+      var name = err && err.name ? err.name : 'Error';
+      var msg = err && err.message ? err.message : String(err);
+      var line = where + ': ' + name + ' ' + msg;
+      pageErrors.push(line);
+      var box = $('errors');
+      if (box) box.textContent += line + '\n';
+    } catch (e) { /* nothing left to do */ }
+  }
+
+  function safe(where, fn) {
+    return function () {
+      try { return fn.apply(this, arguments); } catch (e) { showError(where, e); }
+    };
+  }
+
+  try {
+    window.addEventListener('error', function (e) {
+      showError('page', (e && e.error) || { message: e && e.message });
+    });
+    window.addEventListener('unhandledrejection', function (e) {
+      showError('promise', e && e.reason);
+    });
+  } catch (e) { showError('setup handlers', e); }
+
+  try {
+    var now = (window.performance && typeof performance.now === 'function')
+      ? function () { return performance.now(); }
+      : function () { return Date.now(); };
+
+    function say(text) { var el = $('status'); if (el) el.textContent = text; }
+
+    function phaseSeconds() {
+      try {
+        var m = /[?&]t=([0-9.]+)/.exec(location.search || '');
+        var v = m ? parseFloat(m[1]) : NaN;
+        if (v > 0 && v <= 600) return v;
+      } catch (e) { showError('t param', e); }
+      return 45;
+    }
+
+    // ---- environment ----
+    var Ctor = null;
+    var env = { ua: '?', secure: '?', ctor: 'none', processLocally: false, wakeLock: false, standalone: 'n/a' };
+    try { env.ua = navigator.userAgent; } catch (e) { showError('ua', e); }
+    try { env.secure = String(window.isSecureContext); } catch (e) { showError('secure', e); }
+    try {
+      if (window.SpeechRecognition) { Ctor = window.SpeechRecognition; env.ctor = 'SpeechRecognition'; }
+      else if (window.webkitSpeechRecognition) { Ctor = window.webkitSpeechRecognition; env.ctor = 'webkitSpeechRecognition'; }
+    } catch (e) { showError('constructor', e); }
+    try { env.processLocally = !!(Ctor && Ctor.prototype && ('processLocally' in Ctor.prototype)); } catch (e) { showError('processLocally', e); }
+    // Checked before the tap, so the tap itself can start the recognizer without waiting.
+    var useLocal = false;
+    env.local = 'not offered';
+    try {
+      if (env.processLocally && Ctor && typeof Ctor.available === 'function') {
+        Ctor.available({ langs: ['en-US'], processLocally: true }).then(function (state) {
+          env.local = String(state);
+          useLocal = state === 'available';
+        }).catch(function (e) { env.local = 'check failed'; });
+      }
+    } catch (e) { env.local = 'check failed'; }
+    try { env.wakeLock = !!(navigator.wakeLock && typeof navigator.wakeLock.request === 'function'); } catch (e) { showError('wakeLock check', e); }
+    try { if ('standalone' in navigator) env.standalone = String(navigator.standalone); } catch (e) { showError('standalone', e); }
+
+    // ---- wake lock (keeps the screen on so auto-lock does not end the test) ----
+    var wake = { lock: null, got: false, err: '' };
+    function getWakeLock() {
+      try {
+        if (!env.wakeLock || wake.lock) return;
+        var pr = navigator.wakeLock.request('screen');
+        if (pr && typeof pr.then === 'function') {
+          pr.then(function (l) {
+            wake.lock = l; wake.got = true;
+            try { l.addEventListener('release', function () { wake.lock = null; }); } catch (e) { /* optional */ }
+          }, function (e) { wake.err = (e && e.name) || 'error'; });
+        }
+      } catch (e) { wake.err = (e && e.name) || 'error'; showError('wake lock', e); }
+    }
+    function releaseWakeLock() {
+      try {
+        if (wake.lock && typeof wake.lock.release === 'function') {
+          var pr = wake.lock.release();
+          if (pr && typeof pr.catch === 'function') pr.catch(function (e) { showError('wake release', e); });
+        }
+      } catch (e) { showError('wake release', e); }
+      wake.lock = null;
+    }
+
+    // ---- run state ----
+    var SECS = phaseSeconds();
+    var PHASES = [
+      { name: 'A', mode: 'continuous, same recognizer', continuous: true },
+      { name: 'B', mode: 'single, new recognizer per end', continuous: false }
+    ];
+    var queue = [];
+    var finished = [];
+    var phase = null;
+    var ticker = null;
+    var running = false;
+    var stoppedEarly = false;
+    var runStarted = '';
+
+    function newStats(def) {
+      return { name: def.name, mode: def.mode, sessions: 0, restartOk: 0, restartFail: 0, recognizers: 0,
+               startExc: 0, startExcTypes: {}, errors: {}, results: 0, finals: 0, words: 0,
+               firstResultMs: null, maxGapMs: 0, hangs: 0, hidden: 0, ranMs: 0 };
+    }
+
+    function bump(map, key) { map[key] = (map[key] || 0) + 1; }
+
+    function countWords(text) {
+      var parts = String(text || '').trim().split(/\s+/);
+      var n = 0;
+      for (var i = 0; i < parts.length; i++) if (parts[i]) n++;
+      return n;
+    }
+
+    function touch(p) { p.lastEvent = now(); }
+
+    // A session counts as started on the first sign of life (some engines skip `start`).
+    function markStarted(p) {
+      if (p.sessionStart === null) {
+        p.sessionStart = now();
+        p.finalsSeen = {};
+        p.stats.sessions++;
+      }
+      if (p.pendingRestart) { p.pendingRestart = false; p.stats.restartOk++; }
+    }
+
+    function build(p) {
+      var rec = new Ctor();
+      p.stats.recognizers++;
+      rec.lang = 'en-US';
+      rec.interimResults = true;
+      rec.continuous = p.continuous;
+      try { rec.maxAlternatives = 1; } catch (e) { /* optional */ }
+      try {
+        // Only ask for on-device recognition when the browser says the language pack is installed;
+        // otherwise every session dies at once with "language-not-supported".
+        if (useLocal && 'processLocally' in rec) rec.processLocally = true;
+      } catch (e) { showError('set processLocally', e); }
+
+      // Events from a recognizer we have replaced or a finished phase are ignored.
+      function live() { return phase === p && p.rec === rec && !p.done; }
+
+      rec.onstart = safe('onstart', function () { if (!live()) return; touch(p); markStarted(p); });
+      rec.onaudiostart = safe('onaudiostart', function () { if (!live()) return; touch(p); markStarted(p); });
+      rec.onresult = safe('onresult', function (e) { if (!live()) return; touch(p); markStarted(p); onResult(p, e); });
+      rec.onerror = safe('onerror', function (e) {
+        if (!live()) return;
+        touch(p);
+        bump(p.stats.errors, (e && e.error) ? String(e.error) : 'unknown');
+      });
+      rec.onend = safe('onend', function () { if (!live()) return; touch(p); onEnd(p); });
+      var other = ['onsoundstart', 'onspeechstart', 'onspeechend', 'onsoundend', 'onaudioend', 'onnomatch'];
+      for (var i = 0; i < other.length; i++) {
+        rec[other[i]] = safe(other[i], function () { if (live()) touch(p); });
+      }
+      return rec;
+    }
+
+    function tryStart(p, isRestart) {
+      if (phase !== p || p.done || !p.rec) return;
+      p.lastEvent = now(); // a fresh attempt resets the watchdog
+      if (isRestart) p.pendingRestart = true;
+      try {
+        p.rec.start();
+      } catch (e) {
+        p.stats.startExc++;
+        bump(p.stats.startExcTypes, (e && e.name) ? String(e.name) : 'Error');
+        if (p.pendingRestart) { p.pendingRestart = false; p.stats.restartFail++; }
+        scheduleRestart(p, 1000, !p.continuous);
+      }
+    }
+
+    function scheduleRestart(p, delay, fresh) {
+      if (phase !== p || p.done) return;
+      clearTimeout(p.restartTimer);
+      var go = function () {
+        p.restartTimer = null;
+        if (phase !== p || p.done) return;
+        if (now() >= p.endAt) return;
+        if (fresh || !p.rec) {
+          try { p.rec = build(p); }
+          catch (e) {
+            showError('new recognizer', e);
+            p.rec = null;
+            p.stats.restartFail++;
+            p.lastEvent = now();
+            scheduleRestart(p, 1000, true);
+            return;
+          }
+        }
+        tryStart(p, true);
+      };
+      if (delay > 0) p.restartTimer = setTimeout(safe('restart', go), delay);
+      else go(); // restart straight from the end handler, as the app will
+    }
+
+    function onResult(p, e) {
+      var s = p.stats;
+      var t = now();
+      s.results++;
+      if (s.firstResultMs === null) s.firstResultMs = Math.round(t - p.t0);
+      if (p.lastResult !== null) s.maxGapMs = Math.max(s.maxGapMs, Math.round(t - p.lastResult));
+      p.lastResult = t;
+
+      var list = e && e.results;
+      if (!list) return;
+      var from = (typeof e.resultIndex === 'number') ? e.resultIndex : 0;
+      var shown = '';
+      for (var i = 0; i < list.length; i++) {
+        var r = list[i];
+        if (!r || !r[0]) continue;
+        var text = String(r[0].transcript || '');
+        shown += ' ' + text;
+        // Each final index is counted once per session even if the engine repeats it.
+        if (i >= from && r.isFinal && !p.finalsSeen[i]) {
+          p.finalsSeen[i] = true;
+          s.finals++;
+          s.words += countWords(text);
+        }
+      }
+      // Words are shown live only; they never go into the stats or the result.
+      var words = shown.trim().split(/\s+/);
+      var el = $('words');
+      if (el) el.textContent = words.slice(-14).join(' ');
+    }
+
+    function onEnd(p) {
+      if (p.pendingRestart) { p.pendingRestart = false; p.stats.restartFail++; }
+      var lived = p.sessionStart !== null ? now() - p.sessionStart : 0;
+      p.sessionStart = null;
+      if (now() >= p.endAt) return;
+      // Back off when a session dies within 1 s so a broken engine does not spin.
+      scheduleRestart(p, lived < 1000 ? 1000 : 0, !p.continuous);
+    }
+
+    function hang(p) {
+      p.stats.hangs++;
+      if (p.pendingRestart) { p.pendingRestart = false; p.stats.restartFail++; }
+      var old = p.rec;
+      p.rec = null;
+      p.sessionStart = null;
+      p.lastEvent = now();
+      if (old) { try { old.abort(); } catch (e) { showError('abort after hang', e); } }
+      scheduleRestart(p, 300, true);
+    }
+
+    function beginPhase(def) {
+      var p = {
+        def: def, continuous: def.continuous, stats: newStats(def),
+        t0: now(), endAt: now() + SECS * 1000, lastEvent: now(), lastResult: null,
+        rec: null, sessionStart: null, finalsSeen: {}, pendingRestart: false,
+        restartTimer: null, done: false
+      };
+      phase = p;
+      try { p.rec = build(p); }
+      catch (e) {
+        showError('first recognizer', e);
+        p.stats.startExc++;
+        bump(p.stats.startExcTypes, (e && e.name) ? String(e.name) : 'Error');
+        scheduleRestart(p, 1000, true);
+        return;
+      }
+      tryStart(p, false);
+    }
+
+    function endPhase() {
+      var p = phase;
+      if (!p || p.done) return;
+      p.done = true;
+      clearTimeout(p.restartTimer);
+      if (p.pendingRestart) { p.pendingRestart = false; p.stats.restartFail++; }
+      p.stats.ranMs = Math.round(now() - p.t0);
+      var r = p.rec;
+      p.rec = null;
+      if (r) { try { r.abort(); } catch (e) { showError('abort at phase end', e); } }
+      finished.push(p.stats);
+      var next = stoppedEarly ? null : queue.shift();
+      if (next) {
+        say('Phase ' + p.def.name + ' done. Starting phase ' + next.name + '...');
+        // Short pause so the old recognizer has let go of the microphone.
+        setTimeout(safe('next phase', function () { if (running) beginPhase(next); }), 800);
+      } else {
+        finish();
+      }
+    }
+
+    function tick() {
+      var p = phase;
+      if (!running || !p || p.done) return;
+      var t = now();
+      if (t >= p.endAt) { endPhase(); return; }
+      if (t - p.lastEvent >= WATCHDOG_MS) hang(p);
+      var left = Math.max(0, Math.ceil((p.endAt - t) / 1000));
+      say('Phase ' + p.def.name + ' (' + p.def.mode + '): ' + left + ' s left. Talk normally.');
+      var el = $('counts');
+      if (el) el.textContent = finished.concat([p.stats]).map(fmtStats).join('\n');
+    }
+
+    // ---- result ----
+    function fmtMap(m) {
+      var k = Object.keys(m);
+      if (!k.length) return '-';
+      return k.map(function (x) { return x + ':' + m[x]; }).join(' ');
+    }
+
+    function fmtStats(s) {
+      return s.name + ' ' + s.mode + (s.ranMs ? ', ran ' + Math.round(s.ranMs / 1000) + ' s' : '') + '\n' +
+        '  sessions ' + s.sessions + ' | restarts ok ' + s.restartOk + ' failed ' + s.restartFail +
+        ' | recognizers ' + s.recognizers + '\n' +
+        '  start() exceptions ' + s.startExc + ' ' + fmtMap(s.startExcTypes) + '\n' +
+        '  errors ' + fmtMap(s.errors) + '\n' +
+        '  results ' + s.results + ' | finals ' + s.finals + ' | words in finals ' + s.words + '\n' +
+        '  first result ' + (s.firstResultMs === null ? 'none' : s.firstResultMs + ' ms') +
+        ' | longest gap ' + (s.results < 2 ? 'n/a' : s.maxGapMs + ' ms') +
+        ' | hangs ' + s.hangs + ' | hidden ' + s.hidden;
+    }
+
+    function resultText() {
+      var lines = [
+        'vc-live ' + VERSION + ' ' + runStarted + (stoppedEarly ? ' (stopped early)' : ''),
+        'ua: ' + env.ua,
+        'secure: ' + env.secure + ' | ctor: ' + env.ctor + ' | processLocally: ' + (env.processLocally ? 'yes' : 'no') + ' (on-device: ' + env.local + ', used: ' + (useLocal ? 'yes' : 'no') + ')' +
+          ' | wakeLock: ' + (env.wakeLock ? 'yes' : 'no') +
+          (env.wakeLock ? ' (got: ' + (wake.got ? 'yes' : 'no') + (wake.err ? ', ' + wake.err : '') + ')' : '') +
+          ' | standalone: ' + env.standalone,
+        'phase length: ' + SECS + ' s | watchdog: ' + (WATCHDOG_MS / 1000) + ' s'
+      ];
+      for (var i = 0; i < finished.length; i++) lines.push(fmtStats(finished[i]));
+      if (!finished.length) lines.push('no phases ran');
+      lines.push('page errors: ' + pageErrors.length);
+      for (var j = 0; j < pageErrors.length && j < 5; j++) lines.push('  ' + pageErrors[j].slice(0, 200));
+      return lines.join('\n');
+    }
+
+    function showResult() {
+      var ta = $('result');
+      if (ta) ta.value = resultText();
+      var copy = $('copy');
+      if (copy) copy.disabled = false;
+    }
+
+    function finish() {
+      running = false;
+      phase = null;
+      if (ticker !== null) { clearInterval(ticker); ticker = null; }
+      releaseWakeLock();
+      var el = $('counts');
+      if (el) el.textContent = '';
+      var w = $('words');
+      if (w) w.textContent = '';
+      showResult();
+      say('Done. Tap Copy result and send it.');
+      $('start').disabled = !Ctor;
+      $('start').textContent = 'Run again';
+      $('stop').disabled = true;
+    }
+
+    // ---- buttons ----
+    $('start').addEventListener('click', safe('start', function () {
+      if (running || !Ctor) return;
+      running = true;
+      stoppedEarly = false;
+      finished = [];
+      queue = PHASES.slice(1);
+      try { runStarted = new Date().toISOString(); } catch (e) { runStarted = ''; }
+      $('start').disabled = true;
+      $('stop').disabled = false;
+      $('copy').disabled = true;
+      $('result').value = '';
+      say('Starting phase A...');
+      // The first start() must run synchronously inside the tap, before anything async.
+      beginPhase(PHASES[0]);
+      getWakeLock();
+      ticker = setInterval(safe('tick', tick), 500);
+    }));
+
+    $('stop').addEventListener('click', safe('stop', function () {
+      if (!running) return;
+      stoppedEarly = true;
+      if (phase && !phase.done) endPhase(); else finish();
+    }));
+
+    $('copy').addEventListener('click', safe('copy', function () {
+      var ta = $('result');
+      var text = ta ? ta.value : '';
+      function fallback() {
+        try {
+          ta.focus();
+          ta.select();
+          try { ta.setSelectionRange(0, text.length); } catch (e) { /* older engines */ }
+          var ok = document.execCommand && document.execCommand('copy');
+          say(ok ? 'Copied.' : 'Could not copy. Select the text below and copy it by hand.');
+        } catch (e) {
+          showError('copy', e);
+          say('Could not copy. Select the text below and copy it by hand.');
+        }
+      }
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          navigator.clipboard.writeText(text).then(function () { say('Copied.'); }, fallback);
+          return;
+        }
+      } catch (e) { showError('clipboard', e); }
+      fallback();
+    }));
+
+    document.addEventListener('visibilitychange', safe('visibility', function () {
+      if (!running) return;
+      if (document.visibilityState === 'hidden') { if (phase && !phase.done) phase.stats.hidden++; }
+      else getWakeLock(); // the lock is dropped when the page is hidden
+    }));
+
+    // ---- initial screen ----
+    if (!Ctor) {
+      $('start').disabled = true;
+      say('Speech recognition is not available in this browser. The result below says so.');
+      showResult();
+    } else {
+      say('Ready. Each phase runs ' + SECS + ' s (' + (SECS * 2) + ' s in total).');
+    }
+  } catch (e) {
+    showError('probe', e);
+  }
+})();
+</script>
+</body>
+</html>
