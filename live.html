@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="theme-color" content="#0c0f12">
+<title>vc-live</title>
+<link rel="stylesheet" href="./live.css">
+<script>
+// Runs before the app: any error lands on the page, not in a console nobody can open on an iPad.
+(function () {
+  function show(text) {
+    var box = document.getElementById('msg');
+    var t = document.getElementById('msgText');
+    if (!box || !t) return;
+    t.textContent = text;
+    box.className = 'msg error';
+    box.hidden = false;
+  }
+  window.vcShowError = show;
+  window.addEventListener('error', function (e) {
+    var where = e.filename ? ' (' + String(e.filename).split('/').pop() + ':' + e.lineno + ')' : '';
+    show('Something went wrong: ' + (e.message || 'unknown error') + where + '. Reloading the page may help.');
+  });
+  window.addEventListener('unhandledrejection', function (e) {
+    var r = e.reason;
+    show('Something went wrong: ' + ((r && r.message) || r) + '. Reloading the page may help.');
+  });
+  setTimeout(function () {
+    if (!window.vcLiveStarted) show('The app did not start. Check the connection and reload the page.');
+  }, 10000);
+})();
+</script>
+</head>
+<body data-ear="off">
+<div class="app">
+  <header class="bar">
+    <button id="listenBtn" type="button" aria-pressed="false">Listen</button>
+    <span id="pulse" class="pulse" aria-hidden="true"></span>
+    <span id="earState" class="ear-state" role="status">Not listening</span>
+    <span class="grow"></span>
+    <button id="prevBtn" type="button" aria-label="Previous slide">‹</button>
+    <span id="pos" class="pos">–</span>
+    <button id="nextBtn" type="button" aria-label="Next slide">›</button>
+    <span class="grow"></span>
+    <button id="overviewBtn" type="button">Overview</button>
+    <button id="flagBtn" type="button" aria-label="Flag: something was needed here">Flag</button>
+    <button id="debriefBtn" type="button">Debrief</button>
+    <button id="settingsBtn" type="button">Settings</button>
+  </header>
+  <div id="msg" class="msg" role="alert" hidden>
+    <span id="msgText"></span>
+    <button id="msgClose" type="button" aria-label="Hide message">✕</button>
+  </div>
+  <button id="tapBar" class="tapbar" type="button" hidden>Listening paused. Tap to keep listening</button>
+  <main class="main">
+    <div id="stage" class="stage"><img id="slideImg" alt=""></div>
+    <aside id="rail" class="rail" aria-label="Suggestions" aria-live="polite"></aside>
+
+<section id="loadView" class="overlay" hidden>
+  <div class="ov-head"><h2>vc-live</h2></div>
+  <div class="ov-body center">
+    <p>Load your slides to begin: choose the <b>.vcdeck</b> file.</p>
+    <label class="filebtn big">Load deck<input type="file" id="deckFile"></label>
+    <p class="hint">The deck is kept on this device after that, so you only do this once.</p>
+    <button id="loadDebrief" type="button">Debrief past sessions</button>
+  </div>
+</section>
+
+<section id="overviewView" class="overlay" hidden>
+  <div class="ov-head"><h2 id="ovTitle">All slides</h2><button id="ovClose" type="button">Close</button></div>
+  <div class="ov-body"><div id="ovGrid" class="grid"></div></div>
+</section>
+
+<section id="settingsView" class="overlay" hidden>
+  <div class="ov-head"><h2>Settings</h2><button id="settingsClose" type="button">Done</button></div>
+  <div class="ov-body form">
+    <fieldset>
+      <legend>Suggestions</legend>
+      <div id="presetSeg" class="seg" role="group" aria-label="How often to suggest">
+        <button type="button" data-preset="quiet">Quiet</button>
+        <button type="button" data-preset="normal">Normal</button>
+        <button type="button" data-preset="eager">Eager</button>
+      </div>
+      <p class="hint">Quiet suggests less often, Eager more often.</p>
+    </fieldset>
+    <fieldset>
+      <legend>Privacy</legend>
+      <label class="switch"><input type="checkbox" id="keepWords"> Keep the words around each suggestion (only with permission)</label>
+      <p class="hint">Off: only the deck's own words that matched are saved, never what anyone said. Changing this starts a new session.</p>
+    </fieldset>
+    <fieldset>
+      <legend>Listening</legend>
+      <select id="strategy" aria-label="Listening strategy">
+        <option value="single">Restart after each phrase (best on iPad)</option>
+        <option value="continuous">Continuous</option>
+      </select>
+    </fieldset>
+    <fieldset>
+      <legend>Type or dictate here</legend>
+      <textarea id="typeBox" rows="3" placeholder="Type or dictate here" aria-label="Type or dictate here"></textarea>
+      <div class="row"><button id="typeSend" type="button">Send</button><span id="typeResult" class="hint"></span></div>
+      <p class="hint">If listening fails, tap the box and use the keyboard's microphone button.</p>
+    </fieldset>
+    <fieldset>
+      <legend>Deck</legend>
+      <p id="deckInfo">No deck loaded.</p>
+      <label class="filebtn">Load another deck<input type="file" id="deckFile2"></label>
+    </fieldset>
+    <fieldset>
+      <legend>Sessions</legend>
+      <div id="sessList"></div>
+    </fieldset>
+    <p id="aboutLine" class="hint"></p>
+  </div>
+</section>
+
+<section id="debriefView" class="overlay" hidden>
+  <div class="ov-head"><h2>Debrief</h2><button id="debriefClose" type="button">Done</button></div>
+  <div class="ov-tools">
+    <select id="dbSession" aria-label="Session"></select>
+    <label class="filebtn">Import<input type="file" id="dbImport"></label>
+    <button id="dbExport" type="button">Export</button>
+    <button id="dbShare" type="button" hidden>Share</button>
+  </div>
+  <div class="ov-body">
+    <p id="dbSummary" class="summary"></p>
+    <p id="dbNote" class="hint" hidden></p>
+    <div id="dbRows"></div>
+  </div>
+</section>
+  </main>
+</div>
+
+<script type="module" src="./live.js"></script>
+<script nomodule>
+  window.vcLiveStarted = true;
+  window.vcShowError('This browser is too old for vc-live. Please update iPadOS / Safari.');
+</script>
+</body>
+</html>
